@@ -1,3 +1,4 @@
+// CFLAGS: -framework Foundation
 #import <Foundation/Foundation.h>
 
 // HTTP header field names are case-insensitive and a nil value removes the field (VibeDarling/darling#966).
