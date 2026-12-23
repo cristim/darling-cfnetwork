@@ -17,6 +17,10 @@
 #import <CFNetwork/CFNSURLConnection.h>
 
 #import <Foundation/NSArray.h>
+#import <Foundation/NSURLAuthenticationChallenge.h>
+#import <Foundation/NSURLCredential.h>
+#import <Foundation/NSURLCredentialStorage.h>
+#import <Foundation/NSURLProtectionSpace.h>
 #import <Foundation/NSBundle.h>
 #import <Foundation/NSCharacterSet.h>
 #import <Foundation/NSData.h>
@@ -36,6 +40,10 @@
 #import <Foundation/NSURL.h>
 #import <Foundation/NSURLError.h>
 #import <Foundation/NSURLResponse.h>
+#import <Foundation/NSRunLoop.h>
+#import <Foundation/NSStream.h>
+#include <CoreFoundation/CFRunLoop.h>
+#include <dispatch/dispatch.h>
 #include <mach-o/dyld.h>
 #include <math.h>
 #include <stdlib.h>
@@ -78,11 +86,36 @@ static void deliverMetrics(__NSCFURLSession *session, NSURLSessionTask *task, NS
 - (void)_taskDidFinish:(NSURLSessionTask *)task;
 @end
 
-@interface __NSCFURLSessionDataTask () <_NSURLSessionCurlTransfer>
+// Scheduling takes over the stream's delegate, and an NSInputStream subclass
+// need not implement either: then the stream is only polled.
+static BOOL canScheduleStream(NSInputStream *stream)
+{
+    SEL needed[] = { @selector(delegate), @selector(setDelegate:), @selector(scheduleInRunLoop:forMode:), @selector(removeFromRunLoop:forMode:) };
+    for (size_t i = 0; i < sizeof(needed) / sizeof(needed[0]); i++)
+    {
+        if ([stream methodForSelector:needed[i]] == [NSInputStream instanceMethodForSelector:needed[i]])
+            return NO;
+    }
+    id delegate = [stream delegate];
+    return delegate == nil || delegate == stream;
+}
+
+// A run loop mode of the transport thread with only body streams in it.
+static NSString * const kBodyStreamMode = @"org.darlinghq.NSURLSession.bodyStream";
+
+@interface __NSCFURLSessionDataTask () <_NSURLSessionCurlTransfer, NSStreamDelegate>
 - (void)_setBodyObserver:(void (^)(int64_t received, int64_t expected))observer;
 - (void)_receivedHeaderLine:(const char *)bytes length:(size_t)length;
 - (size_t)_receivedBody:(const char *)bytes length:(size_t)length;
 - (void)_uploadedBytes:(int64_t)uploaded;
+- (long)_readBodyStream:(char *)buffer length:(size_t)length;
+- (void)_sendRequest:(NSURLRequest *)request;
+- (void)_sendRequest:(NSURLRequest *)request withBodyStream:(NSInputStream *)stream;
+- (void)_resumeBodyLater;
+- (void)_resumeBodyOfTransfer:(void *)easy;
+- (void)_redirectDecided:(NSURLRequest *)request response:(NSHTTPURLResponse *)response;
+- (void)_offerChallenge:(NSArray *)spaces index:(NSUInteger)index response:(NSHTTPURLResponse *)response;
+- (void)_expireChallenge:(NSUInteger)serial;
 @end
 
 @implementation __NSCFURLSession
@@ -281,29 +314,43 @@ static void deliverMetrics(__NSCFURLSession *session, NSURLSessionTask *task, NS
     return [self downloadTaskWithResumeData:resumeData completionHandler:nil];
 }
 
+// Documented: the body data and body stream of the request are ignored.
+- (NSURLSessionUploadTask *)_uploadTaskWithRequest:(NSURLRequest *)request body:(NSData *)body error:(NSError *)error completionHandler:(DataTaskCompletionHandler)completionHandler
+{
+    NSURLSessionDataTask *task = [self dataTaskWithRequest:request completionHandler:completionHandler];
+    [(__NSCFURLSessionDataTask *)task _setTaskBody:body error:error];
+    return (NSURLSessionUploadTask *)task;
+}
+
 - (NSURLSessionUploadTask *)uploadTaskWithRequest:(NSURLRequest *)request fromFile:(NSURL *)fileURL completionHandler:(DataTaskCompletionHandler)completionHandler
 {
-    return (NSURLSessionUploadTask *)[self dataTaskWithRequest:request completionHandler:completionHandler];
+    NSError *error = nil;
+    // Read, not mapped: a mapped file that shrinks before it is sent kills the
+    // process.
+    NSData *body = [NSData dataWithContentsOfURL:fileURL options:0 error:&error];
+    return [self _uploadTaskWithRequest:request body:body error:body != nil ? nil : error completionHandler:completionHandler];
 }
 
 - (NSURLSessionUploadTask *)uploadTaskWithRequest:(NSURLRequest *)request fromFile:(NSURL *)fileURL
 {
-    return (NSURLSessionUploadTask *)[self dataTaskWithRequest:request completionHandler:nil];
+    return [self uploadTaskWithRequest:request fromFile:fileURL completionHandler:nil];
 }
 
 - (NSURLSessionUploadTask *)uploadTaskWithRequest:(NSURLRequest *)request fromData:(NSData *)bodyData completionHandler:(DataTaskCompletionHandler)completionHandler
 {
-    return (NSURLSessionUploadTask *)[self dataTaskWithRequest:request completionHandler:completionHandler];
+    return [self _uploadTaskWithRequest:request body:bodyData != nil ? bodyData : [NSData data] error:nil completionHandler:completionHandler];
 }
 
 - (NSURLSessionUploadTask *)uploadTaskWithRequest:(NSURLRequest *)request fromData:(NSData *)bodyData
 {
-    return (NSURLSessionUploadTask *)[self dataTaskWithRequest:request completionHandler:nil];
+    return [self uploadTaskWithRequest:request fromData:bodyData completionHandler:nil];
 }
 
 - (NSURLSessionUploadTask *)uploadTaskWithStreamedRequest:(NSURLRequest *)request
 {
-    return (NSURLSessionUploadTask *)[self dataTaskWithRequest:request completionHandler:nil];
+    NSURLSessionDataTask *task = [self dataTaskWithRequest:request completionHandler:nil];
+    [(__NSCFURLSessionDataTask *)task _setStreamedUploadTask];
+    return (NSURLSessionUploadTask *)task;
 }
 
 // The tasks of the session that have not completed.
@@ -476,6 +523,11 @@ static int progressCallback(void *task, curl_off_t downloadTotal, curl_off_t dow
     return 0;
 }
 
+static long readBodyStream(void *task, char *buffer, size_t length)
+{
+    return [(__NSCFURLSessionDataTask *)task _readBodyStream:buffer length:length];
+}
+
 NSHTTPCookieStorage *_NSURLSessionCookieStorageForRequest(NSURLSessionConfiguration *configuration, NSURLRequest *request)
 {
     if (![configuration HTTPShouldSetCookies] || ![request HTTPShouldHandleCookies])
@@ -546,6 +598,17 @@ static NSInteger effectivePort(NSURL *url)
     return [[[url scheme] lowercaseString] isEqualToString:@"https"] ? 443 : 80;
 }
 
+static _NSURLSessionAuthOrigin originOfURL(NSURL *url)
+{
+    return (_NSURLSessionAuthOrigin){ [[url scheme] UTF8String], [[url host] UTF8String], effectivePort(url) };
+}
+
+// The bytes of the field, which the header lines were read from as Latin-1.
+static const char *challengeField(NSHTTPURLResponse *response)
+{
+    return [[response valueForHTTPHeaderField:@"WWW-Authenticate"] cStringUsingEncoding:NSISOLatin1StringEncoding];
+}
+
 static BOOL isSameOrigin(NSURL *a, NSURL *b)
 {
     if ([a host] == nil || [b host] == nil)
@@ -605,6 +668,12 @@ static BOOL isSameOrigin(NSURL *a, NSURL *b)
     [_redirectBody release];
     [_redirectRequest release];
     [_redirectResponse release];
+    [_credential release];
+    [_credentialURL release];
+    [_taskBody release];
+    [_taskBodyError release];
+    [_bodyStream release];
+    [_sentBodyStreams release];
     [_delegate release];
     [_settings release];
     free(_curlErrorBuffer);
@@ -784,7 +853,8 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
     {
         suspended = _suspendCount > 0;
     }
-    int mask = suspended ? CURLPAUSE_ALL : (_writePaused ? CURLPAUSE_RECV : CURLPAUSE_CONT);
+    int mask = suspended ? CURLPAUSE_ALL :
+        (_writePaused ? CURLPAUSE_RECV : CURLPAUSE_CONT) | (_upload.waiting ? CURLPAUSE_SEND : CURLPAUSE_CONT);
     [self _curl]->easy_pause(_easy, mask);
 }
 
@@ -803,6 +873,16 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
     }
     [_uploadBody release];
     _uploadBody = nil;
+    if (_bodyStreamScheduled)
+    {
+        [_bodyStream setDelegate:nil];
+        [_bodyStream removeFromRunLoop:[NSRunLoop currentRunLoop] forMode:kBodyStreamMode];
+        _bodyStreamScheduled = NO;
+    }
+    _bodyStreamEnded = NO;
+    if (_sendsStream)
+        [_bodyStream close];
+    _upload.waiting = 0;
 }
 
 - (void)_abortTransfer
@@ -849,6 +929,12 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
             NSString *lowercase = [name lowercaseString];
             if ([lowercaseNames containsObject:lowercase])
                 continue;
+            // The delegate's credential takes the place of the request's.
+            if (_sentCredential && [lowercase isEqualToString:@"authorization"])
+                continue;
+            // libcurl frames a stream body itself.
+            if (_sendsStream && ([lowercase isEqualToString:@"content-length"] || [lowercase isEqualToString:@"transfer-encoding"]))
+                continue;
             [lowercaseNames addObject:lowercase];
             [headers setObject:[sources[i] objectForKey:name] forKey:name];
         }
@@ -888,12 +974,70 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
         [self _finishWithError:[self _errorWithCode:NSURLErrorUnsupportedURL description:@"unsupported URL"]];
         return;
     }
-    if ([request HTTPBodyStream] != nil)
+    if (_taskBodyError != nil)
     {
-        [self _finishWithError:[self _errorWithCode:NSURLErrorUnknown description:@"HTTPBodyStream request bodies are not supported yet"]];
+        NSMutableDictionary *info = [NSMutableDictionary dictionaryWithDictionary:[[self _errorWithCode:NSURLErrorCannotOpenFile description:@"cannot read the file to upload"] userInfo]];
+        [info setObject:_taskBodyError forKey:NSUnderlyingErrorKey];
+        [self _finishWithError:[NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCannotOpenFile userInfo:info]];
+        return;
+    }
+    _sendsStream = _taskBody == nil && (_streamedUploadTask || [request HTTPBodyStream] != nil);
+    if (!_sendsStream)
+    {
+        [self _sendRequest:request];
         return;
     }
 
+    // A stream is read once: sending it again takes a new one.
+    NSInputStream *stream = _streamedUploadTask ? nil : [request HTTPBodyStream];
+    if (stream != nil && ![_sentBodyStreams containsObject:stream])
+    {
+        [self _sendRequest:request withBodyStream:stream];
+        return;
+    }
+    id delegate = [_session _delegateForTask:self respondingTo:@selector(URLSession:task:needNewBodyStream:)];
+    if (delegate == nil)
+    {
+        [self _sendRequest:request withBodyStream:nil];
+        return;
+    }
+    [_session _addDelegateBlock:^{
+        // Read and set on the transport thread.
+        __block BOOL answered = NO;
+        [delegate URLSession:_session task:self needNewBodyStream:^(NSInputStream *newStream) {
+            NSInputStream *retained = [newStream retain];
+            _NSURLSessionCurlPerform(^{
+                if (!answered)
+                {
+                    answered = YES;
+                    [self _sendRequest:request withBodyStream:retained];
+                }
+                [retained release];
+            });
+        }];
+    }];
+}
+
+- (void)_sendRequest:(NSURLRequest *)request withBodyStream:(NSInputStream *)stream
+{
+    if (_finished)
+        return;
+    if (stream == nil)
+    {
+        [self _finishWithError:[self _errorWithCode:NSURLErrorRequestBodyStreamExhausted description:@"no new request body stream"]];
+        return;
+    }
+    [stream retain];
+    [_bodyStream release];
+    _bodyStream = stream;
+    if (_sentBodyStreams == nil)
+        _sentBodyStreams = [[NSMutableArray alloc] init];
+    [_sentBodyStreams addObject:stream];
+    [self _sendRequest:request];
+}
+
+- (void)_sendRequest:(NSURLRequest *)request
+{
     NSHTTPCookieStorage *cookieStorage = _NSURLSessionCookieStorageForRequest([self _configuration], request);
     if (cookieStorage == nil || _NSURLSessionHasCookieHeader([self _configuration], request))
     {
@@ -910,6 +1054,7 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
     if (_finished)
         return;
     NSURL *url = [request URL];
+    NSString *scheme = [[url scheme] lowercaseString];
     NSURLSessionConfiguration *configuration = [self _configuration];
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (_resourceDeadline == 0 && [configuration timeoutIntervalForResource] > 0)
@@ -947,26 +1092,41 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
 
     // libcurl's TLS backend decides server trust, using libcurl's CA bundle
     // (/etc/ssl/cert.pem) as the only anchors; SecTrust, the keychain and
-    // its trust settings are not consulted. Verification is libcurl's
-    // default, and is set here too so that it stays on. A server that fails
-    // it ends the task with NSURLErrorServerCertificateUntrusted. Without a
+    // its trust settings are not consulted. A server that fails verification
+    // ends the task with NSURLErrorServerCertificateUntrusted. Without a
     // SecTrustRef for the connection, delegates are not offered
     // NSURLAuthenticationMethodServerTrust challenges.
-    curl->easy_setopt(easy, CURLOPT_SSL_VERIFYPEER, 1L);
-    curl->easy_setopt(easy, CURLOPT_SSL_VERIFYHOST, 2L);
+    if (_NSURLSessionTLSConfigure(easy, curl->easy_setopt, curl->easy_getinfo, _NSURLSessionTLSVersionsOfConfiguration(configuration)) != CURLE_OK &&
+        [scheme isEqualToString:@"https"])
+    {
+        [self _releaseEasy];
+        [self _finishWithError:[self _errorWithCode:NSURLErrorSecureConnectionFailed description:@"unsupported TLS version"]];
+        return;
+    }
 
     NSString *method = [[request HTTPMethod] uppercaseString];
-    NSData *body = [request HTTPBody];
-    if ([body length] != 0)
+    NSData *body = _sendsStream ? nil : (_taskBody != nil ? _taskBody : [request HTTPBody]);
+    int64_t bodyLength = [body length];
+    const char *bodyHeader = NULL;
+    BOOL reportsProgress = _sendsStream || bodyLength != 0;
+    if (_sendsStream)
+    {
+        if ([_bodyStream streamStatus] == NSStreamStatusNotOpen)
+            [_bodyStream open];
+        bodyLength = _NSURLSessionUploadParseLength([[request valueForHTTPHeaderField:@"Content-Length"] UTF8String]);
+        _upload = (_NSURLSessionUpload){ .read = readBodyStream, .info = self, .length = bodyLength };
+        _bodyWaitStart = 0;
+        bodyHeader = _NSURLSessionUploadConfigure(&_upload, easy, curl->easy_setopt);
+        if (![method isEqualToString:@"POST"])
+            curl->easy_setopt(easy, CURLOPT_CUSTOMREQUEST, [method UTF8String]);
+    }
+    else if (bodyLength != 0)
     {
         _uploadBody = [body retain];
         curl->easy_setopt(easy, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)[body length]);
         curl->easy_setopt(easy, CURLOPT_POSTFIELDS, [body bytes]);
         if (![method isEqualToString:@"POST"])
             curl->easy_setopt(easy, CURLOPT_CUSTOMREQUEST, [method UTF8String]);
-        curl->easy_setopt(easy, CURLOPT_NOPROGRESS, 0L);
-        curl->easy_setopt(easy, CURLOPT_XFERINFOFUNCTION, progressCallback);
-        curl->easy_setopt(easy, CURLOPT_XFERINFODATA, self);
     }
     else if ([method isEqualToString:@"GET"])
     {
@@ -985,13 +1145,26 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
     {
         curl->easy_setopt(easy, CURLOPT_CUSTOMREQUEST, [method UTF8String]);
     }
+    if (reportsProgress)
+    {
+        curl->easy_setopt(easy, CURLOPT_NOPROGRESS, 0L);
+        curl->easy_setopt(easy, CURLOPT_XFERINFOFUNCTION, progressCallback);
+        curl->easy_setopt(easy, CURLOPT_XFERINFODATA, self);
+    }
     @synchronized(self)
     {
         _countOfBytesSent = 0;
-        _countOfBytesExpectedToSend = [body length];
+        // -1 is NSURLSessionTransferSizeUnknown.
+        _countOfBytesExpectedToSend = bodyLength;
     }
 
+    _sentCredential = _credential != nil && _NSURLSessionAuthApply(easy, curl->easy_setopt, _credentialMethod,
+        [[_credential user] UTF8String], [[_credential password] UTF8String], originOfURL(_credentialURL), originOfURL(url));
+    _expectsDigestChallenge = _sentCredential && _credentialMethod == _NSURLSessionAuthDigest;
+
     _headerList = [self _headerListForRequest:request cookieHeader:cookieHeader];
+    if (bodyHeader != NULL)
+        _headerList = curl->slist_append(_headerList, bodyHeader);
     curl->easy_setopt(easy, CURLOPT_HTTPHEADER, _headerList);
 
     // A preconnect task only opens the connection (and does the TLS handshake); it completes
@@ -1023,6 +1196,97 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
     [self _updatePause];
 }
 
+// Called by libcurl, on the transport thread that every transfer shares, so it
+// reads only what the stream already has.
+- (long)_readBodyStream:(char *)buffer length:(size_t)length
+{
+    NSStreamStatus status = [_bodyStream streamStatus];
+    if (status == NSStreamStatusError || status == NSStreamStatusClosed)
+        return _NSURLSessionUploadSourceError;
+    if (status == NSStreamStatusAtEnd)
+        return _NSURLSessionUploadSourceEnd;
+    if (status == NSStreamStatusOpening || ![_bodyStream hasBytesAvailable])
+    {
+        // hasBytesAvailable may stay NO on a stream that has ended until it is
+        // read, which could block; a scheduled stream reports the end.
+        if (_bodyStreamEnded && status != NSStreamStatusOpening)
+            return _NSURLSessionUploadSourceEnd;
+        if (!_bodyStreamScheduled && canScheduleStream(_bodyStream))
+        {
+            [_bodyStream setDelegate:self];
+            [_bodyStream scheduleInRunLoop:[NSRunLoop currentRunLoop] forMode:kBodyStreamMode];
+            _bodyStreamScheduled = YES;
+        }
+        if (_bodyWaitStart == 0)
+            _bodyWaitStart = CFAbsoluteTimeGetCurrent();
+        [self _resumeBodyLater];
+        return _NSURLSessionUploadSourceWait;
+    }
+    _bodyWaitStart = 0;
+    NSInteger count = [_bodyStream read:(uint8_t *)buffer maxLength:length];
+    return count < 0 ? _NSURLSessionUploadSourceError : count;
+}
+
+- (void)stream:(NSStream *)stream handleEvent:(NSStreamEvent)event
+{
+    // Not HasBytesAvailable: it can be late, with nothing left to read.
+    if (event == NSStreamEventEndEncountered)
+        _bodyStreamEnded = YES;
+}
+
+// The transport thread does not sit in a run loop, so a paused upload runs its
+// streams' events and looks at its stream again shortly.
+- (void)_resumeBodyLater
+{
+    void *easy = _easy;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        _NSURLSessionCurlPerform(^{
+            [self _resumeBodyOfTransfer:easy];
+        });
+    });
+}
+
+- (void)_resumeBodyOfTransfer:(void *)easy
+{
+    if (_easy != easy || !(_upload.waiting || _upload.rejected))
+        return;
+    BOOL suspended;
+    @synchronized(self)
+    {
+        suspended = _suspendCount > 0;
+    }
+    // Until the response ends, whatever pause the read callback set is lifted.
+    if (_upload.rejected)
+    {
+        if (!suspended)
+        {
+            _upload.waiting = 0;
+            [self _updatePause];
+        }
+        [self _resumeBodyLater];
+        return;
+    }
+    CFRunLoopRunInMode((CFStringRef)kBodyStreamMode, 0, false);
+    NSStreamStatus status = [_bodyStream streamStatus];
+    if (!suspended && status != NSStreamStatusOpening &&
+        (status != NSStreamStatusOpen || [_bodyStream hasBytesAvailable] || _bodyStreamEnded))
+    {
+        _upload.waiting = 0;
+        [self _updatePause];
+        return;
+    }
+    // A stream with nothing to send is an idle transfer.
+    if (suspended)
+        _bodyWaitStart = CFAbsoluteTimeGetCurrent();
+    NSTimeInterval idle = [self _idleTimeoutForRequest:_currentRequest];
+    if (idle > 0 && CFAbsoluteTimeGetCurrent() - _bodyWaitStart >= idle)
+    {
+        [self _finishWithError:[self _errorWithCode:NSURLErrorTimedOut description:@"the request body stream stalled"]];
+        return;
+    }
+    [self _resumeBodyLater];
+}
+
 - (void)_receivedHeaderLine:(const char *)bytes length:(size_t)length
 {
     NSString *raw = [[NSString alloc] initWithBytes:bytes length:length encoding:NSISOLatin1StringEncoding];
@@ -1038,6 +1302,14 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
         _pendingHTTPVersion = [[parts objectAtIndex:0] copy];
         _pendingStatusCode = [[parts objectAtIndex:1] integerValue];
         [_pendingHeaderLines removeAllObjects];
+        // libcurl answered a held 401 itself.
+        if (_redirectRequest == nil && [_redirectResponse statusCode] == 401)
+        {
+            [_redirectResponse release];
+            _redirectResponse = nil;
+            [_redirectBody release];
+            _redirectBody = nil;
+        }
         return;
     }
     // Trailers after a chunked body arrive with no status line before them.
@@ -1110,6 +1382,10 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
     {
         [request setHTTPMethod:@"GET"];
         [request setHTTPBody:nil];
+        [request setHTTPBodyStream:nil];
+        _streamedUploadTask = NO;
+        [_taskBody release];
+        _taskBody = nil;
         [dropped addObjectsFromArray:@[ @"content-type", @"content-length", @"transfer-encoding" ]];
     }
     if ([dropped count] != 0)
@@ -1135,6 +1411,15 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
     _pendingStatusCode = 0;
     [_pendingHeaderLines removeAllObjects];
 
+    // The body still follows libcurl's first Digest round.
+    if (!_NSURLSessionAuthIsDigestRound(&_expectsDigestChallenge, [response statusCode]) && _sendsStream)
+    {
+        _NSURLSessionUploadResponseArrived(&_upload, [response statusCode]);
+        // A waiting upload is being polled already.
+        if (_upload.rejected && !_upload.waiting)
+            [self _resumeBodyLater];
+    }
+
     // the cookies of every response, redirects included
     _NSURLSessionStoreResponseCookies(_NSURLSessionCookieStorageForRequest([self _configuration], _currentRequest), self, response);
 
@@ -1146,6 +1431,16 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
         // Kept in case the delegate declines the redirect.
         if ([_session _delegateForTask:self respondingTo:@selector(URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler:)] != nil)
             _redirectBody = [[NSMutableData alloc] init];
+        return;
+    }
+    // A 401 is held until the transfer ends, to ask the delegate then.
+    _NSURLSessionAuthChallenge challenge;
+    if ([response statusCode] == 401 &&
+        [_session _delegateForTask:self respondingTo:@selector(URLSession:task:didReceiveChallenge:completionHandler:)] != nil &&
+        _NSURLSessionAuthParse(challengeField(response), &challenge, 1) != 0)
+    {
+        _redirectResponse = [response retain];
+        _redirectBody = [[NSMutableData alloc] init];
         return;
     }
     [self _deliverResponse:response];
@@ -1252,7 +1547,7 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
 
 - (size_t)_receivedBody:(const char *)bytes length:(size_t)length
 {
-    if (_redirectRequest != nil)
+    if (_redirectResponse != nil)
     {
         [_redirectBody appendBytes:bytes length:length];
         return length;
@@ -1269,6 +1564,8 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
 - (void)_uploadedBytes:(int64_t)uploaded
 {
     int64_t sent, expected, delta;
+    if (_sendsStream)
+        uploaded = _NSURLSessionUploadBodyBytes(&_upload, uploaded);
     @synchronized(self)
     {
         delta = uploaded - _countOfBytesSent;
@@ -1305,15 +1602,35 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
         const char *text = (_curlErrorBuffer != NULL && _curlErrorBuffer[0] != '\0') ? _curlErrorBuffer : [self _curl]->easy_strerror(code);
         message = [NSString stringWithUTF8String:text];
     }
+    // libcurl only knows that the read callback stopped the transfer.
+    NSError *bodyError = nil;
+    if (code != CURLE_OK && _sendsStream && _upload.failure != _NSURLSessionUploadSucceeding)
+    {
+        NSError *streamError = _upload.failure == _NSURLSessionUploadReadFailed ? [_bodyStream streamError] : nil;
+        NSString *reason = _upload.failure == _NSURLSessionUploadReadFailed ?
+            @"the request body stream failed" : @"the request body stream ended before its Content-Length";
+        NSMutableDictionary *info = [NSMutableDictionary dictionaryWithDictionary:[[self _errorWithCode:NSURLErrorUnknown description:reason] userInfo]];
+        if (streamError != nil)
+            [info setObject:streamError forKey:NSUnderlyingErrorKey];
+        bodyError = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorUnknown userInfo:info];
+    }
     long verifyResult = 0;
     if (code == CURLE_PEER_FAILED_VERIFICATION && _easy != NULL)
         [self _curl]->easy_getinfo(_easy, CURLINFO_SSL_VERIFYRESULT, &verifyResult);
     [self _releaseEasy];
     _transferDoneWhileAwaiting = NO;
 
+    if (bodyError != nil)
+    {
+        [self _finishWithError:bodyError];
+        return;
+    }
     if (code != CURLE_OK)
     {
-        [self _finishWithError:[self _errorWithCode:_NSURLSessionErrorCodeForCurl(code, verifyResult) description:message]];
+        NSInteger errorCode = _NSURLSessionErrorCodeForCurl(code, verifyResult);
+        if (_NSURLSessionTLSIsRefusal(code, _NSURLSessionTLSVersionsOfConfiguration([self _configuration])))
+            errorCode = NSURLErrorSecureConnectionFailed;
+        [self _finishWithError:[self _errorWithCode:errorCode description:message]];
         return;
     }
     if (_redirectRequest != nil)
@@ -1321,9 +1638,14 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
         [self _followRedirect];
         return;
     }
+    if (_redirectResponse != nil)
+    {
+        [self _askForCredential];
+        return;
+    }
     if (_redirectBody != nil)
     {
-        // The body of a redirect the delegate declined.
+        // The body of a redirect or challenge the delegate declined.
         NSData *body = [_redirectBody autorelease];
         _redirectBody = nil;
         [self _deliverData:body];
@@ -1351,10 +1673,16 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
         return;
     }
     [_session _addDelegateBlock:^{
+        // Read and set on the transport thread.
+        __block BOOL answered = NO;
         [delegate URLSession:_session task:self willPerformHTTPRedirection:response newRequest:request completionHandler:^(NSURLRequest *chosen) {
             NSURLRequest *copy = [chosen copy];
             _NSURLSessionCurlPerform(^{
-                [self _redirectDecided:copy response:response];
+                if (!answered)
+                {
+                    answered = YES;
+                    [self _redirectDecided:copy response:response];
+                }
             });
             [copy release];
         }];
@@ -1382,6 +1710,105 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
         return;
     }
     [self _transferDoneWithCode:CURLE_OK];
+}
+
+// Offers the challenges of the held 401 to the delegate, one at a time.
+- (void)_askForCredential
+{
+    NSHTTPURLResponse *response = [_redirectResponse autorelease];
+    _redirectResponse = nil;
+    if (_sentCredential)
+        _authFailureCount++;
+
+    _NSURLSessionAuthChallenge challenges[8];
+    size_t count = _NSURLSessionAuthParse(challengeField(response), challenges, 8);
+    NSURL *url = [_currentRequest URL];
+    NSString *protocol = [[url scheme] caseInsensitiveCompare:@"https"] == NSOrderedSame ? NSURLProtectionSpaceHTTPS : NSURLProtectionSpaceHTTP;
+    NSMutableArray *spaces = [NSMutableArray array];
+    for (size_t i = 0; i < count; i++)
+    {
+        // UTF-8, as RFC 7617 has it; a realm that is not valid UTF-8 is Latin-1.
+        NSString *realm = [NSString stringWithCString:challenges[i].realm encoding:NSUTF8StringEncoding];
+        if (realm == nil)
+            realm = [NSString stringWithCString:challenges[i].realm encoding:NSISOLatin1StringEncoding];
+        NSURLProtectionSpace *space = [[[NSURLProtectionSpace alloc] initWithHost:[url host] port:effectivePort(url) protocol:protocol realm:realm
+            authenticationMethod:challenges[i].method == _NSURLSessionAuthDigest ? NSURLAuthenticationMethodHTTPDigest : NSURLAuthenticationMethodHTTPBasic] autorelease];
+        [spaces addObject:space];
+    }
+    [self _offerChallenge:spaces index:0 response:response];
+}
+
+- (void)_offerChallenge:(NSArray *)spaces index:(NSUInteger)index response:(NSHTTPURLResponse *)response
+{
+    id delegate = [_session _delegateForTask:self respondingTo:@selector(URLSession:task:didReceiveChallenge:completionHandler:)];
+    if (delegate == nil || index >= [spaces count])
+    {
+        // As without a delegate: the 401 is the response.
+        [self _redirectDecided:nil response:response];
+        return;
+    }
+    NSURLProtectionSpace *space = [spaces objectAtIndex:index];
+    NSURLCredential *proposed = [[[self _configuration] URLCredentialStorage] defaultCredentialForProtectionSpace:space];
+    NSURLAuthenticationChallenge *challenge = [[[NSURLAuthenticationChallenge alloc] initWithProtectionSpace:space
+        proposedCredential:proposed previousFailureCount:_authFailureCount failureResponse:response error:nil sender:nil] autorelease];
+    NSURL *url = [_currentRequest URL];
+    NSUInteger serial = ++_challengeSerial;
+    [self _expireChallenge:serial];
+    if (_finished)
+        return;
+    [_session _addDelegateBlock:^{
+        [delegate URLSession:_session task:self didReceiveChallenge:challenge completionHandler:^(NSURLSessionAuthChallengeDisposition disposition, NSURLCredential *credential) {
+            NSURLCredential *chosen = [credential retain];
+            _NSURLSessionCurlPerform(^{
+                if (serial == _challengeSerial && !_finished)
+                {
+                    _challengeSerial++;
+                    if (disposition == NSURLSessionAuthChallengeCancelAuthenticationChallenge)
+                    {
+                        [self _finishWithError:[self _errorWithCode:NSURLErrorCancelled description:@"cancelled"]];
+                    }
+                    else if (disposition == NSURLSessionAuthChallengeRejectProtectionSpace)
+                    {
+                        [self _offerChallenge:spaces index:index + 1 response:response];
+                    }
+                    else if (disposition == NSURLSessionAuthChallengeUseCredential &&
+                        _NSURLSessionAuthUsable([[space authenticationMethod] isEqualToString:NSURLAuthenticationMethodHTTPDigest] ? _NSURLSessionAuthDigest : _NSURLSessionAuthBasic,
+                            [[chosen user] UTF8String], [[chosen password] UTF8String]))
+                    {
+                        [_credential release];
+                        _credential = [chosen retain];
+                        [_credentialURL release];
+                        _credentialURL = [url retain];
+                        _credentialMethod = [[space authenticationMethod] isEqualToString:NSURLAuthenticationMethodHTTPDigest] ? _NSURLSessionAuthDigest : _NSURLSessionAuthBasic;
+                        // Sends the request again, a body stream anew.
+                        [self _redirectDecided:_currentRequest response:response];
+                    }
+                    else
+                    {
+                        [self _redirectDecided:nil response:response];
+                    }
+                }
+                [chosen release];
+            });
+        }];
+    }];
+}
+
+// The resource timeout also bounds the wait for the delegate.
+- (void)_expireChallenge:(NSUInteger)serial
+{
+    if (_finished || serial != _challengeSerial || _resourceDeadline == 0)
+        return;
+    if (CFAbsoluteTimeGetCurrent() >= _resourceDeadline)
+    {
+        [self _finishWithError:[self _errorWithCode:NSURLErrorTimedOut description:@"The resource timeout expired"]];
+        return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        _NSURLSessionCurlPerform(^{
+            [self _expireChallenge:serial];
+        });
+    });
 }
 
 // May run on any thread when no transfer was ever started.
@@ -1449,6 +1876,18 @@ LOCKED_OBJECT_GETTER(id <NSURLSessionTaskDelegate>, delegate, _delegate)
 - (void)_setMetricsReportedByOwner
 {
     _metricsReportedByOwner = YES;
+}
+
+- (void)_setStreamedUploadTask
+{
+    _streamedUploadTask = YES;
+}
+
+- (void)_setTaskBody:(NSData *)body error:(NSError *)error
+{
+    _taskBody = [body copy];
+    _taskBodyError = [error retain];
+    _countOfBytesExpectedToSend = [_taskBody length];
 }
 
 @end

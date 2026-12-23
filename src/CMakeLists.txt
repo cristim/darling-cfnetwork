@@ -59,6 +59,7 @@ set(cfnetwork_sources
 	URL/CFNSURLConnection.m
 	HTTP/CFHTTPServer.c
 	HTTP/CFHTTPMessage.c
+	HTTP/CFHTTPVersions.c
 	HTTP/CFHTTPStream.c
 	# HTTP/SPNEGO/spnegoKrb.cpp
 	# HTTP/SPNEGO/spnegoDER.cpp
@@ -106,6 +107,9 @@ set(cfnetwork_sources
 	URL/NSHSTSStorage.m
 	URL/NSCFURLSession.m
 	URL/NSURLSessionCurl.m
+	URL/NSURLSessionUploadStream.c
+	URL/NSURLSessionTLS.c
+	URL/NSURLSessionHTTPAuth.c
 	URL/NSCFURLSessionWebSocketTask.m
 	URL/NSURLSessionCurlErrors.m
 
